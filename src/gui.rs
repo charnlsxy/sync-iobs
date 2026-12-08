@@ -620,13 +620,15 @@ impl App {
             ClipOp::Paste => {
                 // 本地有未同步的修改时会被覆盖，状态里如实说明
                 let dirty = !self.clip_text.is_empty() && self.clip_text != self.clip_synced;
+                // 先把「是否为空」取出来：下面 copy_text 会把 r.text 移走，之后不能再借用它
+                let empty = r.text.is_empty();
                 self.clip_text = r.text.clone();
                 self.clip_synced = r.text.clone();
-                if !r.text.is_empty() {
+                if !empty {
                     ctx.copy_text(r.text);
                 }
                 self.clip_level = 1;
-                self.clip_status = if r.text.is_empty() {
+                self.clip_status = if empty {
                     format!("粘贴板为空 · {}", now)
                 } else if dirty {
                     format!("已读取并写入系统剪贴板（覆盖了未同步的修改）· {}", now)
