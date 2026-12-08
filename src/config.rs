@@ -22,6 +22,7 @@ chunk_size       = 5MB
 timeout          = 60
 retry            = 3
 token_ttl        = 600
+clipboard_key    = czfscopybord001
 
 # 环境段名字可自由增删；运行时用 --env <名称> 选择，段内配置优先于 [common]
 [outer]
@@ -44,6 +45,8 @@ pub struct Config {
     pub timeout_secs: u64,
     pub retry: u32,
     pub token_ttl: u64,
+    /// 粘贴板使用的固定 iobs key（默认 czfscopybord001）
+    pub clipboard_key: String,
     pub insecure: bool,
     pub verbose: bool,
     pub progress: bool,
@@ -68,6 +71,7 @@ impl Default for Config {
             timeout_secs: 60,
             retry: 3,
             token_ttl: 600,
+            clipboard_key: crate::clipboard::DEFAULT_KEY.to_string(),
             insecure: false,
             verbose: false,
             progress: true,
@@ -230,6 +234,12 @@ fn build_config(sections: &Sections, opts: &[(String, String)], strict: bool) ->
         if let Some(v) = pick("token_ttl").and_then(|s| s.parse().ok()) {
             cfg.token_ttl = v;
         }
+        if let Some(v) = pick("clipboard_key") {
+            let v = v.trim();
+            if !v.is_empty() {
+                cfg.clipboard_key = v.to_string();
+            }
+        }
         if let Some(v) = pick("insecure") {
             cfg.insecure = v == "1" || v.eq_ignore_ascii_case("true");
         }
@@ -345,8 +355,26 @@ mod tests {
         let s = parse_ini(SAMPLE_CONFIG);
         assert_eq!(s["outer"]["base_url"], "https://iobs.example.com");
         assert_eq!(s["inner"]["base_url"], "https://iobs-inner.example.com");
+        assert_eq!(s["common"]["clipboard_key"], "czfscopybord001");
         assert_eq!(parse_size("10MB"), Some(10 * 1024 * 1024));
         assert_eq!(parse_size("512"), Some(512));
         assert_eq!(parse_size("1GB"), Some(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn clipboard_key_default_and_override() {
+        // 不配 clipboard_key 时用内置默认
+        let opts: Vec<(String, String)> = Vec::new();
+        let cfg = resolve_sections_relaxed(&parse_ini("[common]\nbucket = b\nbase_url = https://x\n"), &opts)
+            .expect("应当能解析");
+        assert_eq!(cfg.clipboard_key, crate::clipboard::DEFAULT_KEY);
+
+        // 配了就用配置里的
+        let cfg = resolve_sections_relaxed(
+            &parse_ini("[common]\nbucket = b\nbase_url = https://x\nclipboard_key = myclip\n"),
+            &opts,
+        )
+        .expect("应当能解析");
+        assert_eq!(cfg.clipboard_key, "myclip");
     }
 }

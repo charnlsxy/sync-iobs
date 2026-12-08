@@ -5,12 +5,29 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::clipboard;
 use crate::config::{self, Config, Sections};
 use crate::error::Res;
 use crate::http::Client;
 use crate::iobs::{HistoryItem, Iobs, HISTORY_KEY};
 use crate::log::{self, LogBuf};
 use crate::progress::{human_bytes, Progress, Shared, TaskState};
+
+/// 粘贴板操作类型（后台线程执行，结果回传给界面）
+#[derive(Clone, Copy, PartialEq)]
+enum ClipOp {
+    Copy,
+    Paste,
+    Clear,
+}
+
+/// 粘贴板后台任务的结果
+struct ClipResult {
+    op: ClipOp,
+    ok: bool,
+    text: String,
+    err: String,
+}
 
 // —— 设计色板（浅色）——
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
@@ -242,6 +259,17 @@ struct App {
     /// 需要重新拉取历史。由**上传线程在写回记录成功后**置位，
     /// 这样能保证「先写完再拉取」的时序；UI 只负责取这个标记并触发。
     history_refresh: Arc<AtomicBool>,
+
+    /// 粘贴板文本框内容
+    clip_text: String,
+    /// 上次与 iobs 同步成功的内容，用来判断「本地是否有未同步的修改」
+    clip_synced: String,
+    /// 状态栏文案 + 级别（0 中性 / 1 成功 / 2 警告 / 3 错误）
+    clip_status: String,
+    clip_level: u8,
+    /// 粘贴板后台任务：进行中标记 + 结果回传（同样不能在 UI 线程里发请求）
+    clip_busy: Arc<AtomicBool>,
+    clip_pending: Arc<Mutex<Option<ClipResult>>>,
 }
 
 impl App {
@@ -302,6 +330,12 @@ impl App {
             history_loading: Arc::new(AtomicBool::new(false)),
             history_pending: Arc::new(Mutex::new(None)),
             history_refresh: Arc::new(AtomicBool::new(false)),
+            clip_text: String::new(),
+            clip_synced: String::new(),
+            clip_status: "尚未同步".to_string(),
+            clip_level: 0,
+            clip_busy: Arc::new(AtomicBool::new(false)),
+            clip_pending: Arc::new(Mutex::new(None)),
         };
         app.load_history_async();
         log::push(&app.logs, "INFO", format!("界面已就绪，当前环境：{}", app.env));
@@ -485,6 +519,128 @@ impl App {
     /// 标记一次历史刷新请求（点「刷新」、切换环境时用）
     fn request_history_refresh(&self) {
         self.history_refresh.store(true, Ordering::SeqCst);
+    }
+
+    /// 粘贴板：在后台线程里做一次读 / 写 / 清空，结果放进 `clip_pending`，由 `ui()` 每帧取回。
+    /// 粘贴板内容可能很大且要走网络，绝不能在 UI 线程里同步做。
+    fn clip_run(&mut self, op: ClipOp, text: String) {
+        if !self.has_credentials() {
+            return;
+        }
+        // 上一项还没回来就跳过，避免并发读写互相覆盖
+        if self.clip_busy.swap(true, Ordering::SeqCst) {
+            self.clip_level = 2;
+            self.clip_status = "上一项操作还在进行，请稍候".to_string();
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let logs = self.logs.clone();
+        let key = self.cfg.clipboard_key.clone();
+        let pending = self.clip_pending.clone();
+        let busy = self.clip_busy.clone();
+        std::thread::spawn(move || {
+            // 守卫：即使线程内 panic 也会复位标记，否则粘贴板会永远卡在「进行中」
+            let _guard = LoadingGuard(busy.clone());
+            let result: Res<String> = (|| {
+                let client = Client::new(&cfg, Some(logs.clone()))?;
+                let io = Iobs::new(cfg.clone(), client);
+                match op {
+                    ClipOp::Copy | ClipOp::Clear => {
+                        clipboard::save(&io, &key, &text)?;
+                        Ok(text)
+                    }
+                    ClipOp::Paste => clipboard::load(&io, &key),
+                }
+            })();
+            let r = match result {
+                Ok(t) => ClipResult { op, ok: true, text: t, err: String::new() },
+                Err(e) => ClipResult { op, ok: false, text: String::new(), err: e.to_string() },
+            };
+            let mut g = match pending.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *g = Some(r);
+        });
+        self.clip_level = 0;
+        self.clip_status = match op {
+            ClipOp::Copy => "正在写入 iobs…",
+            ClipOp::Paste => "正在从 iobs 读取…",
+            ClipOp::Clear => "正在清空 iobs 上的内容…",
+        }
+        .to_string();
+    }
+
+    fn clip_copy(&mut self) {
+        let text = self.clip_text.clone();
+        self.clip_run(ClipOp::Copy, text);
+    }
+
+    fn clip_paste(&mut self) {
+        self.clip_run(ClipOp::Paste, String::new());
+    }
+
+    fn clip_clear(&mut self) {
+        self.clip_run(ClipOp::Clear, String::new());
+    }
+
+    /// 切换环境后本地内容不再对应当前环境，清掉避免把上一个环境的内容误写过去
+    fn clip_reset(&mut self) {
+        self.clip_text.clear();
+        self.clip_synced.clear();
+        self.clip_level = 0;
+        self.clip_status = "已切换环境，请重新读取".to_string();
+    }
+
+    /// 取回粘贴板后台结果并更新界面（`ui()` 每帧调用）
+    fn clip_take(&mut self, ctx: &egui::Context) {
+        let mut g = match self.clip_pending.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let r = match g.take() {
+            Some(r) => r,
+            None => return,
+        };
+        drop(g);
+
+        let now = fmt_hms(crate::token::now_secs());
+        if !r.ok {
+            self.clip_level = 3;
+            self.clip_status = format!("失败：{}", r.err);
+            log::push(&self.logs, "ERR", format!("粘贴板操作失败：{}", r.err));
+            return;
+        }
+        match r.op {
+            ClipOp::Copy => {
+                self.clip_synced = r.text;
+                self.clip_level = 1;
+                self.clip_status = format!("已写入 iobs · {}", now);
+            }
+            ClipOp::Paste => {
+                // 本地有未同步的修改时会被覆盖，状态里如实说明
+                let dirty = !self.clip_text.is_empty() && self.clip_text != self.clip_synced;
+                self.clip_text = r.text.clone();
+                self.clip_synced = r.text.clone();
+                if !r.text.is_empty() {
+                    ctx.copy_text(r.text);
+                }
+                self.clip_level = 1;
+                self.clip_status = if r.text.is_empty() {
+                    format!("粘贴板为空 · {}", now)
+                } else if dirty {
+                    format!("已读取并写入系统剪贴板（覆盖了未同步的修改）· {}", now)
+                } else {
+                    format!("已读取并写入系统剪贴板 · {}", now)
+                };
+            }
+            ClipOp::Clear => {
+                self.clip_text.clear();
+                self.clip_synced.clear();
+                self.clip_level = 2;
+                self.clip_status = format!("iobs 上的内容已清空 · {}", now);
+            }
+        }
     }
 
     /// 从历史记录一键下载：保存到 dl_out（留空则当前目录），文件名用记录里的原始文件名
@@ -678,13 +834,17 @@ impl eframe::App for App {
             }
         }
 
+        // 取回粘贴板后台任务的结果（写入 / 读取 / 清空都在后台线程做）
+        self.clip_take(&ctx);
+
         // 有任务在跑才持续重绘。100ms（10fps）对进度条已足够，
         // 再快只会让低配机器白烧 CPU —— 每帧都要重建整个界面。
         let running = self
             .tasks
             .lock()
             .map(|v| v.iter().any(|t| t.status == "running"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || self.clip_busy.load(Ordering::SeqCst);
         if running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -758,6 +918,8 @@ impl App {
                                 self.msg = format!("已切换到 {}", self.env);
                                 log::push(&self.logs, "INFO", format!("已切换环境：{} -> {}", self.env, self.cfg.base_url));
                                 self.request_history_refresh();
+                                // 粘贴板内容属于上一个环境，清空避免误写
+                                self.clip_reset();
                             }
                             Err(e) => {
                                 self.msg = format!("切换失败：{}", e);
@@ -861,6 +1023,70 @@ impl App {
                         .desired_width(90.0),
                 );
             });
+        });
+
+        // —— 粘贴板 ——
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "粘贴板");
+                ui.label(
+                    egui::RichText::new(format!("iobs key: {}", self.cfg.clipboard_key))
+                        .color(TEXT_FAINT)
+                        .small(),
+                );
+                if self.clip_busy.load(Ordering::SeqCst) {
+                    chip(ui, "进行中", ACCENT, ACCENT_SOFT);
+                } else if self.clip_text != self.clip_synced {
+                    chip(ui, "未同步", WARN, egui::Color32::from_rgb(250, 238, 218));
+                } else if self.clip_text.is_empty() {
+                    chip(ui, "未读取", TEXT_MUTED, egui::Color32::from_rgb(241, 239, 232));
+                } else {
+                    chip(ui, "已同步", OK, OK_SOFT);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "清空") {
+                        self.clip_clear();
+                    }
+                    if ghost_button(ui, "粘贴（读取）") {
+                        self.clip_paste();
+                    }
+                    if primary_button(ui, "复制（写入）") {
+                        self.clip_copy();
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            form_row(ui, "内容", |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.clip_text)
+                        .hint_text("在此输入或粘贴文本，点「复制（写入）」上传到 iobs；在另一台机器或另一个环境点「粘贴（读取）」取回")
+                        .desired_rows(5)
+                        .desired_width(ui.available_width()),
+                );
+            });
+            let chars = self.clip_text.chars().count();
+            let bytes = self.clip_text.len();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} 字符 · {}", chars, human_bytes(bytes as u64)))
+                        .color(TEXT_MUTED)
+                        .small(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let color = match self.clip_level {
+                        1 => OK,
+                        2 => WARN,
+                        3 => DANGER,
+                        _ => TEXT_FAINT,
+                    };
+                    ui.label(egui::RichText::new(&self.clip_status).color(color).small());
+                });
+            });
+            ui.label(
+                egui::RichText::new("内容以明文存放在共享 bucket，请勿粘贴长期有效的密钥")
+                    .color(TEXT_FAINT)
+                    .small(),
+            );
         });
 
         // —— 下载 ——

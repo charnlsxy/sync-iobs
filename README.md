@@ -1,6 +1,6 @@
 # sync-iobs
 
-iobs 文件双向同步命令行工具：上传 / 下载、实时进度、自定义 key 与文件名后缀、内外网地址可配。
+iobs 文件双向同步命令行工具：上传 / 下载、实时进度、自定义 key 与文件名后缀、内外网地址可配、跨环境粘贴板。
 
 - 语言：Rust（edition 2021）
 - 依赖：`ureq` + `native-tls`（SHA1 / HMAC / base64 / JSON / INI / CLI / 进度条全部自实现）
@@ -100,6 +100,39 @@ sync-iobs upload ./a.zip --env inner
 ```
 
 key 支持占位符：`{file}` 完整文件名、`{name}` 主文件名、`{ext}` 扩展名、`{ts}` 时间戳、`{date}` 日期。
+
+## 粘贴板（跨环境复制粘贴）
+
+把一段文本存到固定的 iobs key 上，多台机器 / 多个环境之间互相复制粘贴。
+
+- key 固定为 `czfscopybord001`（可用 `iobs.ini` 的 `clipboard_key` 改），内容是**一段纯文本**，**覆盖式**保存，不留历史
+- 跟随 `--env` 选中的运行环境；内外网是同一个 bucket 时，切环境即可读到对方写的内容
+- 走小文件直传，不分片，单份上限 1MB；服务端文件名固定为 `czfscopybord001.png`（bucket 会拒绝部分后缀）
+- `paste` 每次都是一次真实请求，没有本地缓存，读到的就是服务端此刻的最新内容
+- 因为存的是纯文本，现有的 `sync-iobs download czfscopybord001` / `url czfscopybord001` 不用改就能直接看内容
+
+```bash
+# 写入（省略文本则从 stdin 读，适合管道）
+sync-iobs clip copy "select * from t_policy where policy_no='PA1234567890';"
+echo "$TOKEN" | sync-iobs clip copy
+
+# 读取最新内容（直接管道给别的命令）
+sync-iobs clip paste | pbcopy
+
+# 清空
+sync-iobs clip clear
+
+# 跨环境：内网写、外网读（同一 bucket）
+sync-iobs clip copy "hello" --env inner
+sync-iobs clip paste --env outer
+```
+
+文本以 `-` 开头时用 `--` 分隔：`sync-iobs clip copy -- "-x=1"`。
+
+GUI 里对应「粘贴板」卡片：多行文本框 + 复制（写入）/ 粘贴（读取）/ 清空，读取成功后同时写入系统剪贴板；
+读写都在后台线程执行，不阻塞界面；切换环境会自动清空本地内容，避免把上一个环境的内容误写过去。
+
+> 粘贴板内容以**明文**存放在共享 bucket，请勿粘贴长期有效的密钥。日志与报错只带长度和首行预览，不打印全文。
 
 ## 服务端的两个硬约束（实测）
 

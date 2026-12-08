@@ -310,13 +310,19 @@ impl Iobs {
         Ok(got)
     }
 
+    /// 把一个 key 的内容整份读进内存（内容小、不需要落盘的场景：历史文件、粘贴板）
+    pub fn download_bytes(&self, key: &str) -> Res<Vec<u8>> {
+        let url = self.download_url(key);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut prog = Progress::new("download", 0, false);
+        self.client.get_into(&url, &mut buf, 0, &mut prog)?;
+        Ok(buf)
+    }
+
     /// 读取最近上传历史：下载 HISTORY_KEY 并解析；key 不存在或解析失败都返回空
     pub fn load_history(&self) -> Vec<HistoryItem> {
-        let url = self.download_url(HISTORY_KEY);
-        let mut buf: Vec<u8> = Vec::new();
-        let mut prog = Progress::new("history", 0, false);
-        match self.client.get_into(&url, &mut buf, 0, &mut prog) {
-            Ok(_) => parse_history(&buf).unwrap_or_default(),
+        match self.download_bytes(HISTORY_KEY) {
+            Ok(buf) => parse_history(&buf).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
     }

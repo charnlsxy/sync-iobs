@@ -14,6 +14,7 @@ file_ext         = png        ; 服务端保存的文件名后缀（bucket 会�
 timeout          = 60
 retry            = 3
 token_ttl        = 600        ; token 有效期（秒）
+clipboard_key    = czfscopybord001  ; 粘贴板使用的固定 iobs key（留空则用默认值）
 
 # 环境段名字可自由增删，运行时用 --env <名称> 选择；下面两个只是示例
 [outer]

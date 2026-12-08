@@ -1,4 +1,5 @@
 mod cli;
+mod clipboard;
 mod config;
 mod log;
 mod error;
@@ -24,6 +25,9 @@ sync-iobs — iobs 文件双向同步工具
   sync-iobs download <key> [--out <本地路径>] [--resume]
   sync-iobs url      <key>
   sync-iobs history          列出最近上传的 10 条记录
+  sync-iobs clip copy [文本]  覆盖写入粘贴板（省略文本则从 stdin 读）
+  sync-iobs clip paste        读出粘贴板最新内容并打印（每次都是实时请求）
+  sync-iobs clip clear        清空粘贴板
   sync-iobs init-config [路径]
 
 环境/连接:
@@ -45,6 +49,10 @@ sync-iobs — iobs 文件双向同步工具
 
 key 默认取本地文件名；--key 支持占位符 {file} {name} {ext} {ts} {date}
 --ext 只改变服务端保存的文件名后缀，不影响 key
+
+粘贴板：固定 iobs key（默认 czfscopybord001，可用配置 clipboard_key 改），
+内容是一段纯文本、覆盖式保存，跟随 --env 选择的运行环境；
+文本以 - 开头时用 -- 分隔，例如：sync-iobs clip copy -- "-x=1"
 "###;
 
 fn main() {
@@ -121,6 +129,7 @@ fn run(argv: Vec<String>) -> Res<()> {
             }
             Ok(())
         }
+        "clip" => cmd_clip(&io, &args),
         _ => fail(2, format!("未知命令：{}（用 --help 查看用法）", cmd)),
     }
 }
@@ -208,6 +217,55 @@ fn cmd_download(
     prog.finish();
     println!("下载完成：{}（{}）", out.display(), human_bytes(n));
     Ok(())
+}
+
+/// 粘贴板：copy 覆盖写入 / paste 实时读取 / clear 清空
+fn cmd_clip(io: &iobs::Iobs, args: &[String]) -> Res<()> {
+    let key = io.cfg.clipboard_key.clone();
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "copy" => {
+            let text = match args.get(1) {
+                Some(t) => t.clone(),
+                // 没给文本就从 stdin 读（管道 / 重定向场景）
+                None => {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    s
+                }
+            };
+            clipboard::save(io, &key, &text)?;
+            println!(
+                "已写入粘贴板（key={}，{}，预览：{}）",
+                key,
+                human_bytes(text.len() as u64),
+                clipboard::preview(&text, 40)
+            );
+            Ok(())
+        }
+        "paste" => {
+            let text = clipboard::load(io, &key)?;
+            if text.is_empty() {
+                eprintln!("（粘贴板为空）");
+            } else {
+                // 原样输出，方便直接管道给别的命令；末尾没换行才补一个
+                print!("{}", text);
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+            Ok(())
+        }
+        "clear" => {
+            clipboard::clear(io, &key)?;
+            println!("已清空粘贴板（key={}）", key);
+            Ok(())
+        }
+        _ => fail(
+            2,
+            "用法: sync-iobs clip copy [文本] | clip paste | clip clear",
+        ),
+    }
 }
 
 fn resolve_key(opts: &[(String, String)], path: &std::path::Path) -> String {
