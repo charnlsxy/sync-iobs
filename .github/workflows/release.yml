@@ -156,10 +156,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Apple Silicon（M 系列）。注意：macos-14 已于 2026-11-02 退役
-          # （退役后该标签的 job 会被直接 cancelled），arm64 改用官方推荐的 macos-15
+          # Apple Silicon（M 系列）。**不再用 arm64 runner**：macos-14 已于 2026-11-02 退役，
+          # 而 GitHub 托管的 macOS arm64 池长期容量紧张（job 排队 15 分钟后被 cancelled，
+          # annotations: "The job was not acquired by Runner of type hosted"）。
+          # 改为在 Intel runner 上交叉编译 aarch64-apple-darwin（Apple SDK 天然支持双架构）。
           - arch: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
             label: arm64
           # Intel 芯片。注意：macos-13 已于 2025-12-08 退役，
           # Intel 必须使用 macos-15-intel（官方最后一个 x86_64 镜像，支持到 2027-08）
@@ -215,6 +217,21 @@ jobs:
             exit 1
           fi
           echo "尺寸校验通过：GUI 明显大于 CLI"
+
+      # arm64 是在 Intel runner 上交叉编译的，必须确认产物真的是目标架构，
+      # 否则会把 x86_64 二进制当成 arm64 发出去
+      - name: Verify binary architecture
+        run: |
+          set -eu
+          for f in staging/sync-iobs-gui staging/sync-iobs-cli; do
+            ARCH=$(lipo -archs "$f")
+            echo "$f -> $ARCH"
+            if [ "$ARCH" != "${{ matrix.label }}" ]; then
+              echo "::error::$f 架构为 $ARCH，期望 ${{ matrix.label }}"
+              exit 1
+            fi
+          done
+          echo "架构校验通过：产物为 ${{ matrix.label }}"
 
       - name: Package
         run: |
